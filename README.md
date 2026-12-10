@@ -31,7 +31,7 @@ In this project, a quantitative analysis of market reactions to Trump's social m
 - YM: E-mini Dow Jones Industrial Average
 
 # Method
-**Overall arhictecture:** 
+**Overall architecture:** 
 
 Python is used to collect and store raw data and train and evaluate machine-learning models such as Natural Language Processing (NLP) and random forest models. The data collection is performed by Python because the Massive API free tier limits downloads to 5 requests per second, rendering the benefit of a higher-speed C++ program for downloading data negligible. If the API rate limit is removed or significantly increased, a C++ program to download the raw data can be implemented instead. 
 
