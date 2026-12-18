@@ -1,558 +1,361 @@
 """
-Downloads market data through API requests to Massive.com. The user's API key is required in MASSIVE_API_KEY to run this program.
+Stage 1 (market data): download OHLCV bars from the Massive API. Requires MASSIVE_API_KEY in src/.env.
+Stage 2: store them unmodified in the `raw_market_data_1min` / `raw_market_data_1day` tables.
 
-For INDICES and CRYPTO, all available historical data is downloaded. For FUTURES_PRODUCTS, only data of front-month contracts that were active 
-on the post dates are downloaded. Note that historical data is limited for free tier Massive accounts.
+Data is downloaded for every day in the study period, not just post days, so that pre-post baselines, moving
+averages and other market features can be computed in later stages. Market data does not depend on the posts,
+so this script can run before or after scrape_posts.py.
+
+- Stocks and crypto: 1-min and 1-day bars over the whole period (or from the ticker's start date in
+  TICKER_START_DATES, e.g. SPCX only from SpaceX's listing on 12 Jun 2026).
+- Futures: for each product, the front-month contract on every calendar day is resolved and saved in
+  `futures_front_month`; then 1-min and 1-day bars are downloaded for each contract over the days it was front
+  month (plus ROLL_OVERLAP_DAYS before, so later stages can splice contracts at roll dates).
+
+Downloads are split into chunks recorded in `raw_download_log`. Before downloading, start_of_current_download()
+works out from that log where the previous download of each ticker stopped (or that a ticker has not been
+downloaded yet), and the script continues from there. It then prints how many chunks are left and the earliest
+time the download can finish. Note that free-tier Massive accounts only serve the last MASSIVE_HISTORY_YEARS years
+and are rate limited to REQUESTS_PER_MINUTE requests a minute.
+
+Usage: python download_market_data.py [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--assets JPM X:BTCUSD ES ...]
 """
-
+import argparse
 import os
-from dotenv import load_dotenv
+import sys
 import time
+from datetime import date, datetime, timedelta, timezone
+
 import requests
-import pandas as pd
-from datetime import datetime, timedelta, date
-from zoneinfo import ZoneInfo
 from dateutil.relativedelta import relativedelta
-from db_manager import get_connection
-from psycopg2.extras import execute_values
+from dotenv import load_dotenv
 
-# Constants
-load_dotenv("../.env")
+import db_manager
+from config import (CRYPTO, END_DATE, FUTURES_PRODUCTS, MASSIVE_BASE_URL, MASSIVE_HISTORY_YEARS, START_DATE,
+                    STOCKS, TICKER_START_DATES, asset_name)
+
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 MASSIVE_API_KEY = os.environ.get("MASSIVE_API_KEY")
-BASE_URL = "https://api.massive.com"
-EARLIEST_MARKET_DATA_DATE = date.today() - relativedelta(years=2) # Earliest date that data is accessible on Massive free tier
 
-# List of financial assets
-INDICES = ["I:NDX"]
-CRYPTO = ["X:BTCUSD"]
-FUTURES_PRODUCTS = ["CL", "ZN", "ES", "YM"] 
+CHUNK_DAYS = {"1min": 30, "1day": 366}  # how many days of 1-min and 1-day data to query Massive at once
+PAGE_LIMIT = 50000 # the most bars we will request Massive to return in a response. 30 days of 1-min 24/7 trading data generates 43,200 bars of data, which fits on one page.
+ROLL_OVERLAP_DAYS = 5 # days of data kept before a contract becomes front month. The data collected of consecutive contracts will overlap by this number of days.
+FRONT_MONTH_LOOKBACK_DAYS = 5  # how far back to look for an active contract when none is listed on a date
+MAX_RETRIES = 8
+REQUESTS_PER_MINUTE = 5  # Massive free-tier rate limit, used to estimate the earliest completion time
 
-def api_request(url, params):
+
+# ---------------------------------------------------------------------------
+# API access
+# ---------------------------------------------------------------------------
+def api_get(url, params=None):
     """
-    Make API request to Massive for data. Free tier Massive accounts have rate limits on API requests.
-    Once the rate limit is exceeded, Massive returns error 429. So we will retry requests `retries` number of times
-    to keep checking if the rate limiter has reset.
+    GET a Massive endpoint and return the decoded JSON, or None on failure. Rate-limit (429) responses,
+    server errors and network errors are retried with exponential backoff.
     """
+    params = dict(params or {})
     params["apiKey"] = MASSIVE_API_KEY
-    retries = 10 # No. of retries left 
-    backoff = 2 # No. of seconds to wait between retries
-    while retries > 0:
+    backoff = 2
+    for _ in range(MAX_RETRIES):
         try:
-            response = requests.get(url, params=params, timeout=15)
-            if response.status_code == 429:
-                print(f"Rate limited (ERR 429). Sleeping {backoff} seconds...")
-                time.sleep(backoff)
-                retries -= 1
-                backoff *= 2
-                continue
-            return response
-        except requests.exceptions.RequestException as e:
-            print(f"Request exception: {e}. Retrying in {backoff}s...")
-            time.sleep(backoff)
-            retries -= 1
-            backoff *= 2
+            response = requests.get(url, params=params, timeout=30)
+        except requests.RequestException as e:
+            print(f"  Request error: {e}. Retrying in {backoff}s...")
+        else:
+            if response.status_code == 200:
+                return response.json()
+            if response.status_code != 429 and response.status_code < 500:
+                print(f"  HTTP {response.status_code} from {url}: {response.text[:200]}")
+                return None
+            print(f"  HTTP {response.status_code} (rate limited or server error). Retrying in {backoff}s...")
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 60)
+    print(f"  Giving up on {url} after {MAX_RETRIES} attempts.")
     return None
 
-def format_timestamp_ms(timestamp_ms):
-    """
-    Format the timestamp from Massive, in ms, as a UTC datetime string.
-    """
-    dt = datetime.fromtimestamp(timestamp_ms / 1e3, tz=ZoneInfo("UTC"))
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
 
-def format_timestamp_ns(timestamp_ns):
-    """
-    Format futures timestamp from Massive, in ns, as a UTC datetime string.
-    """
-    dt = datetime.fromtimestamp(timestamp_ns / 1e9, tz=ZoneInfo("UTC"))
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
-
-futures_cache = {}
-def load_futures_cache():
-    """
-    Load front-month futures data from database into the `futures_cache` dictionary.
-    """
-    try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT date, product, ticker, last_trade_date FROM futures_contracts_cache")
-        rows = cursor.fetchall()
-        for r in rows:
-            futures_cache[(str(r[0]), str(r[1]))] = (str(r[2]), str(r[3]))
-        print(f"Loaded {len(futures_cache)} front-month futures contracts from database cache.")
-        cursor.close()
-        conn.close()
-    except Exception as e:
-        print(f"Error loading futures contracts cache from database: {e}")
-
-def save_futures_cache(date_str, product_code, ticker, last_trade_date):
-    """
-    Save the futures' information to the futures_cache dictionary and database.
-    """
-    futures_cache[(date_str, product_code)] = (ticker, last_trade_date)
-    try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO futures_contracts_cache (date, product, ticker, last_trade_date)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (date, product) DO UPDATE SET
-                ticker = EXCLUDED.ticker,
-                last_trade_date = EXCLUDED.last_trade_date
-        """, (date_str, product_code, ticker, last_trade_date))
-        conn.commit()
-        cursor.close()
-        conn.close()
-    except Exception as e:
-        print(f"Error saving futures cache to database: {e}")
-
-def query_front_month_futures_api(product_code, date_str):
-    """
-    Send API request to Massive for futures contracts active on date_str.
-    """
-    url = f"{BASE_URL}/futures/v1/contracts"
-    params = {
-        "product_code": product_code,
-        "date": date_str,        # Point-in-time date; API defaults to today if omitted
-        "active": "true",        # Only return contracts that were tradeable on `date`
-        "ticker.gte": f"{product_code}A",  # Skip spread contracts: spread tickers start with "PRODUCT:"
-                                           # where ":" (ASCII 58) < "A" (ASCII 65), so "PRODUCT:" < "PRODUCTA"
-        "limit": 1000
-    }
-    
-    response = api_request(url, params)
-    if response and response.status_code == 200:
-        data = response.json()
-        results = data.get("results", [])
-        active_contracts = []
-        for c in results:
-            if ":" in c["ticker"] or "-" in c["ticker"]:
-                continue
-            if c["last_trade_date"] < date_str:
-                continue
-            active_contracts.append(c)
-        
-        active_contracts.sort(key=lambda x: x["last_trade_date"])
-        if active_contracts:
-            ticker = active_contracts[0]["ticker"]
-            last_trade_date = active_contracts[0]["last_trade_date"]
-            return ticker, last_trade_date
-    return None
-
-def find_front_month_futures(product_code, date_str):
-    """
-    Search for the front-month futures contracts belonging to a given `product_code`, that were
-    active on the date `date_str`.
-    """
-    if (date_str, product_code) in futures_cache:
-        val = futures_cache[(date_str, product_code)]
-        if val == ("NONE", "NONE") or val == (None, None) or val[0] == "NONE":
+def api_get_all(url, params):
+    """Return all results of a paginated endpoint by following `next_url`, or None if any page fails."""
+    results = []
+    while url:
+        data = api_get(url, params)
+        if data is None:
             return None
-        return val
+        results.extend(data.get("results") or [])
+        url, params = data.get("next_url"), None  # next_url already carries the query (except the API key)
+    return results
 
-    print(f"Searching for front-month {product_code} futures contracts that were active on {date_str}...")
-    result = query_front_month_futures_api(product_code, date_str)
-    if result:
-        ticker, last_trade_date = result
-        save_futures_cache(date_str, product_code, ticker, last_trade_date)
-        time.sleep(0.2)
-        return ticker, last_trade_date
-            
-    curr_dt = datetime.strptime(date_str, "%Y-%m-%d")
-    for i in range(1, 6):
-        prev_date_str = (curr_dt - timedelta(days=i)).strftime("%Y-%m-%d")
-        
-        if (prev_date_str, product_code) in futures_cache:
-            val = futures_cache[(prev_date_str, product_code)]
-            if val != ("NONE", "NONE") and val != (None, None) and val[0] != "NONE":
-                ticker, last_trade_date = val
-                print(f"Found active contract {ticker} from cached date {prev_date_str} for {date_str}.")
-                save_futures_cache(date_str, product_code, ticker, last_trade_date)
-                return ticker, last_trade_date
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def date_chunks(start, end, days):
+    """Split [start, end] (inclusive) into consecutive inclusive (chunk_start, chunk_end) ranges."""
+    chunk_start = start
+    while chunk_start <= end:
+        chunk_end = min(chunk_start + timedelta(days=days - 1), end)
+        yield chunk_start, chunk_end
+        chunk_start = chunk_end + timedelta(days=1)
+
+
+def daterange(start, end):
+    for i in range((end - start).days + 1):
+        yield start + timedelta(days=i)
+
+
+def ms_to_utc(timestamp_ms):
+    return datetime.fromtimestamp(timestamp_ms / 1e3, tz=timezone.utc).replace(tzinfo=None)
+
+
+def bar_from_aggs(asset, ticker, r):
+    """Convert a /v2/aggs result (stock, crypto) into a raw bar tuple."""
+    return (asset, ticker, ms_to_utc(r["t"]), r["t"], r["o"], r["h"], r["l"], r["c"], r.get("v"))
+
+
+def bar_from_futures_aggs(asset, ticker, r):
+    """Convert a /futures/v1/aggs result (timestamps in ns) into a raw bar tuple."""
+    timestamp_ms = r["window_start"] // 1_000_000
+    return (asset, ticker, ms_to_utc(timestamp_ms), timestamp_ms, r["open"], r["high"], r["low"], r["close"],
+            r.get("volume"))
+
+
+# ---------------------------------------------------------------------------
+# Downloads
+# ---------------------------------------------------------------------------
+def fetch_aggs(ticker, frequency, start, end):
+    """Fetch stock/crypto bars for [start, end] from /v2/aggs."""
+    timespan = {"1min": "minute", "1day": "day"}[frequency]
+    url = f"{MASSIVE_BASE_URL}/v2/aggs/ticker/{ticker}/range/1/{timespan}/{start}/{end}"
+    results = api_get_all(url, {"adjusted": "true", "sort": "asc", "limit": PAGE_LIMIT})
+    return None if results is None else [bar_from_aggs(asset_name(ticker), ticker, r) for r in results]
+
+
+def fetch_futures_aggs(product, ticker, frequency, start, end):
+    """Fetch futures contract bars whose window starts within [start, end] from /futures/v1/aggs."""
+    resolution = {"1min": "1min", "1day": "1session"}[frequency]
+    params = {
+        "resolution": resolution,
+        "window_start.gte": start.isoformat(),
+        "window_start.lt": (end + timedelta(days=1)).isoformat(),
+        "limit": PAGE_LIMIT,
+    }
+    results = api_get_all(f"{MASSIVE_BASE_URL}/futures/v1/aggs/{ticker}", params)
+    return None if results is None else [bar_from_futures_aggs(product, ticker, r) for r in results]
+
+
+def download_chunk(ticker, frequency, chunk_start, chunk_end, fetch):
+    """Download one chunk with `fetch(chunk_start, chunk_end)`, store its bars and log the outcome."""
+    bars = fetch(chunk_start, chunk_end)
+    if bars is None:
+        status, n_bars = "failed", 0
+    else:
+        n_bars = db_manager.insert_bars(frequency, bars)
+        status = "success" if n_bars else "empty"
+    db_manager.log_download(ticker, frequency, chunk_start, chunk_end, status, n_bars)
+    print(f"  {ticker} {frequency} {chunk_start} to {chunk_end}: {status} ({n_bars} bars)")
+
+
+def stock_or_crypto_jobs(ticker, start, end):
+    """Return the (ticker, frequency, start, end, fetch) download jobs of a stock or crypto ticker."""
+    ticker_start = TICKER_START_DATES.get(ticker)
+    if ticker_start and ticker_start > start:
+        print(f"{ticker} data only starts on {ticker_start}; downloading from there instead of {start}.")
+        start = ticker_start
+    if start > end:
+        print(f"Skipping {ticker}: no data in the requested period.")
+        return []
+    return [(ticker, frequency, start, end, lambda s, e, f=frequency: fetch_aggs(ticker, f, s, e))
+            for frequency in ("1day", "1min")]
+
+
+# ---------------------------------------------------------------------------
+# Resuming
+# ---------------------------------------------------------------------------
+def first_missing_date(ranges, start, end):
+    """
+    Return the first date in [start, end] that none of the inclusive (range_start, range_end) date ranges covers,
+    or None if they cover all of [start, end].
+    """
+    day = start
+    for range_start, range_end in sorted(ranges):
+        if range_start > day:
+            break  # Gap before this range
+        day = max(day, range_end + timedelta(days=1))
+    return day if day <= end else None
+
+
+def start_of_current_download(ticker, frequency, start, end):
+    """
+    Return the date from which `ticker`'s `frequency` bars in [start, end] still need downloading, i.e. where the
+    previous download stopped: the first date not covered by a completely downloaded chunk in `raw_download_log`.
+    Returns `start` for a ticker that is not in the database yet, and None if [start, end] is already complete.
+
+    Coverage is worked out from the dates of all logged chunks rather than by matching exact chunk dates, so the
+    download resumes in the right place even if chunk boundaries have moved since the last run (e.g. because the
+    free-tier start date moves forward by one day every day).
+    """
+    return first_missing_date(db_manager.load_completed_ranges(ticker, frequency), start, end)
+
+
+def pending_chunks(ticker, frequency, start, end):
+    """Return the chunks of [start, end] still to download, starting from start_of_current_download()."""
+    resume = start_of_current_download(ticker, frequency, start, end)
+    if resume is None:
+        return []
+    completed = db_manager.load_completed_ranges(ticker, frequency)
+    # Skip later chunks that are already complete too, e.g. when only a chunk in the middle failed last time
+    return [(s, e) for s, e in date_chunks(resume, end, CHUNK_DAYS[frequency])
+            if first_missing_date(completed, s, e) is not None]
+
+
+def format_duration(seconds):
+    hours, minutes = divmod(round(seconds / 60), 60)
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min"
+
+
+def print_plan(plan, n_complete):
+    """Print what is left to download and the earliest time the download can finish."""
+    print(f"\n{n_complete} ticker/frequency pairs are already complete.")
+    for ticker, frequency, _, chunks, _ in plan:
+        resume = chunks[0][0]
+        if db_manager.load_completed_ranges(ticker, frequency):
+            where = f"previous download stopped before {resume}"
         else:
-            print(f"Looking back {i} day(s) to {prev_date_str} for active {product_code} contract...")
-            val = query_front_month_futures_api(product_code, prev_date_str)
-            if val:
-                ticker, last_trade_date = val
-                print(f"Found active contract {ticker} on {prev_date_str} for {date_str}.")
-                save_futures_cache(prev_date_str, product_code, ticker, last_trade_date)
-                save_futures_cache(date_str, product_code, ticker, last_trade_date)
-                time.sleep(0.2)
-                return ticker, last_trade_date
+            where = "not in the database yet"
+        print(f"  {ticker} {frequency}: {where}; {len(chunks)} chunk(s) to download from {resume}.")
+    n_chunks = sum(len(chunks) for _, _, _, chunks, _ in plan)
+    seconds = n_chunks * 60 / REQUESTS_PER_MINUTE  # At least one request per chunk
+    finish = datetime.now().astimezone() + timedelta(seconds=seconds)
+    print(f"{n_chunks} chunks to download. At {REQUESTS_PER_MINUTE} requests a minute, the earliest completion "
+          f"time is {finish:%Y-%m-%d %H:%M} local time (in about {format_duration(seconds)}).\n")
+
+
+def query_front_month(product, on_date):
+    """
+    Ask Massive for the contracts of `product` that were active on `on_date` and return the
+    (ticker, last_trade_date) of the one expiring soonest. Returns None if none were listed and
+    raises RuntimeError if the request failed.
+    """
+    data = api_get(f"{MASSIVE_BASE_URL}/futures/v1/contracts", {
+        "product_code": product,
+        "date": on_date.isoformat(),  # Point-in-time date; the API defaults to today if omitted
+        "active": "true",             # Only contracts tradeable on `date`
+        "limit": 1000,
+    })
+    if data is None:
+        raise RuntimeError(f"Could not query {product} contracts on {on_date}.")
+    contracts = [
+        c for c in data.get("results") or []
+        if ":" not in c["ticker"] and "-" not in c["ticker"]  # Skip spread contracts
+        and date.fromisoformat(c["last_trade_date"]) >= on_date
+    ]
+    if not contracts:
+        return None
+    front = min(contracts, key=lambda c: c["last_trade_date"])
+    return front["ticker"], date.fromisoformat(front["last_trade_date"])
+
+
+def resolve_front_months(product, start, end):
+    """
+    Return {date: (ticker, last_trade_date)} with the front-month contract of `product` for every calendar day in
+    [start, end], using cached values from the database where possible.
+
+    A contract that is front month on day d stays front month until its last trade date, so the API is only
+    queried on the first day of each contract rather than on every day.
+    """
+    cached = db_manager.load_front_months(product)
+    resolved, new = {}, {}
+    current = None  # (ticker, last_trade_date) of the contract found most recently
+    try:
+        for day in daterange(start, end):
+            if day in cached and cached[day][0] is not None:
+                current = cached[day]
+            elif current is None or day > current[1]:
+                current = None
+                # Weekends/holidays may list no active contracts, so fall back to the nearest earlier day that does.
+                for lookback in range(FRONT_MONTH_LOOKBACK_DAYS + 1):
+                    found = query_front_month(product, day - timedelta(days=lookback))
+                    if found and found[1] >= day:
+                        current = found
+                        break
+                new[day] = current or (None, None)
+                if current is None:
+                    print(f"  No active {product} contract found around {day}.")
             else:
-                save_futures_cache(prev_date_str, product_code, "NONE", "NONE")
-                time.sleep(0.2)
+                new[day] = current
+            resolved[day] = current or (None, None)
+    finally:
+        db_manager.save_front_months(product, new)  # Keep progress even if a request failed part-way
+    return resolved
 
-    print(f"Could not find {product_code} futures contract that were active on or up to 5 days before {date_str}. Skipping.")
-    save_futures_cache(date_str, product_code, "NONE", "NONE")
-    return None
 
-def download_1day_indices_crypto(ticker):
+def futures_jobs(product, start, end):
     """
-    Send API requests for 1-day frequency data for index and crypto tickers, then save to database.
+    Resolve the front-month contracts of a futures product and return the (ticker, frequency, start, end, fetch)
+    download jobs of each contract.
     """
-    print(f"Downloading 1-day aggregates for {ticker}...")
-    start_date = EARLIEST_MARKET_DATA_DATE
-    url = f"{BASE_URL}/v2/aggs/ticker/{ticker}/range/1/day/{start_date}/{datetime.now().strftime('%Y-%m-%d')}"
-    params = {"limit": 50000}
-    
-    response = api_request(url, params)
-    if response and response.status_code == 200:
-        data = response.json()
-        results = data.get("results", [])
-        if results:
-            try:
-                conn = get_connection()
-                cursor = conn.cursor()
-                insert_query = """
-                    INSERT INTO market_data_1day (ticker, timestamp_utc, timestamp_ms, open, high, low, close, volume)
-                    VALUES %s
-                    ON CONFLICT (ticker, timestamp_utc) DO UPDATE SET
-                        open = EXCLUDED.open,
-                        high = EXCLUDED.high,
-                        low = EXCLUDED.low,
-                        close = EXCLUDED.close,
-                        volume = EXCLUDED.volume
-                """
-                records = []
-                for r in results:
-                    ts_utc = format_timestamp_ms(r["t"])
-                    records.append((ticker.replace(':', '_'), ts_utc, r["t"], r["o"], r["h"], r["l"], r["c"], r.get("v", 0.0)))
-                execute_values(cursor, insert_query, records)
-                conn.commit()
-                cursor.close()
-                conn.close()
-                print(f"Saved {len(results)} daily bars for {ticker} to database.")
-            except Exception as e:
-                print(f"Error saving daily bars for {ticker} to database: {e}")
-        else:
-            print(f"No results returned for 1-day frequency {ticker} data.")
-    else:
-        print(f"Failed to fetch 1-day frequency data for {ticker}.")
-    time.sleep(1.0)
+    print(f"Resolving front-month {product} contracts...")
+    front_months = resolve_front_months(product, start, end)
 
-def download_1day_futures(ticker, first_trade, last_trade):
-    """
-    Send API requests for 1-day frequency data for futures, then save to database.
-    """
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    if last_trade < today_str:
-        # Check if we already have daily data for this expired contract
-        try:
-            conn = get_connection()
-            cursor = conn.cursor()
-            cursor.execute("SELECT 1 FROM market_data_1day WHERE ticker = %s LIMIT 1", (ticker,))
-            exists = cursor.fetchone() is not None
-            cursor.close()
-            conn.close()
-            if exists:
-                return
-        except Exception as e:
-            print(f"Error checking daily data cache for {ticker}: {e}")
+    # Days on which each contract was front month
+    periods = {}
+    for day, (ticker, _) in front_months.items():
+        if ticker is not None:
+            first, last = periods.get(ticker, (day, day))
+            periods[ticker] = (min(first, day), max(last, day))
 
-    print(f"Downloading 1-day aggregates for futures contract {ticker}...")
-    url = f"{BASE_URL}/futures/v1/aggs/{ticker}"
-    params = {
-        "resolution": "1session",
-        "window_start.gte": first_trade,
-        "window_start.lte": last_trade,
-        "limit": 50000
-    }
-    
-    response = api_request(url, params)
-    if response and response.status_code == 200:
-        data = response.json()
-        results = data.get("results", [])
-        if results:
-            try:
-                conn = get_connection()
-                cursor = conn.cursor()
-                insert_query = """
-                    INSERT INTO market_data_1day (ticker, timestamp_utc, timestamp_ms, open, high, low, close, volume)
-                    VALUES %s
-                    ON CONFLICT (ticker, timestamp_utc) DO UPDATE SET
-                        open = EXCLUDED.open,
-                        high = EXCLUDED.high,
-                        low = EXCLUDED.low,
-                        close = EXCLUDED.close,
-                        volume = EXCLUDED.volume
-                """
-                records = []
-                for r in results:
-                    timestamp_ms = r["window_start"] // 1000000
-                    ts_utc = format_timestamp_ns(r["window_start"])
-                    records.append((ticker, ts_utc, timestamp_ms, r["open"], r["high"], r["low"], r["close"], r["volume"]))
-                execute_values(cursor, insert_query, records)
-                conn.commit()
-                cursor.close()
-                conn.close()
-                print(f"Saved {len(results)} daily bars for futures {ticker} to database.")
-            except Exception as e:
-                print(f"Error saving daily futures bars for {ticker} to database: {e}")
-        else:
-            print(f"No results returned for 1-day {ticker} futures data.")
-    else:
-        print(f"Failed to fetch 1-day frequency data for {ticker} futures.")
-    time.sleep(1.0)
+    jobs = []
+    for ticker, (first, last) in sorted(periods.items(), key=lambda item: item[1]):
+        first = max(first - timedelta(days=ROLL_OVERLAP_DAYS), start)
+        for frequency in ("1day", "1min"):
+            jobs.append((ticker, frequency, first, last,
+                         lambda s, e, f=frequency, t=ticker: fetch_futures_aggs(product, t, f, s, e)))
+    return jobs
 
-def is_date_downloaded_in_db(ticker, date_str):
-    """
-    Check if a specific date for a ticker has been processed in download log.
-    """
-    try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT status FROM market_data_download_log WHERE ticker = %s AND date = %s",
-            (ticker, date_str)
-        )
-        row = cursor.fetchone()
-        cursor.close()
-        conn.close()
-        if row is not None:
-            return True, row[0]
-        return False, None
-    except Exception as e:
-        print(f"Error checking download log: {e}")
-        return False, None
-
-def mark_date_downloaded_in_db(ticker, date_str, status):
-    """
-    Mark a date as downloaded (either success or empty) for a ticker.
-    """
-    try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO market_data_download_log (ticker, date, status)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (ticker, date) DO UPDATE SET status = EXCLUDED.status
-        """, (ticker, date_str, status))
-        conn.commit()
-        cursor.close()
-        conn.close()
-    except Exception as e:
-        print(f"Error updating download log: {e}")
-
-def download_1min_indices_crypto(ticker, date_str):
-    """
-    Send API requests for 1-minute frequency data for index and crypto tickers, then save to database.
-    """
-    processed, status = is_date_downloaded_in_db(ticker.replace(':', '_'), date_str)
-    if processed:
-        return
-        
-    url = f"{BASE_URL}/v2/aggs/ticker/{ticker}/range/1/minute/{date_str}/{date_str}"
-    params = {"limit": 50000}
-    
-    response = api_request(url, params)
-    
-    if response and response.status_code == 200:
-        data = response.json()
-        results = data.get("results", [])
-        
-        if results:
-            try:
-                conn = get_connection()
-                cursor = conn.cursor()
-                insert_query = """
-                    INSERT INTO market_data_1min (ticker, timestamp_utc, timestamp_ms, open, high, low, close, volume)
-                    VALUES %s
-                    ON CONFLICT (ticker, timestamp_utc) DO UPDATE SET
-                        open = EXCLUDED.open,
-                        high = EXCLUDED.high,
-                        low = EXCLUDED.low,
-                        close = EXCLUDED.close,
-                        volume = EXCLUDED.volume
-                """
-                records = []
-                for r in results:
-                    ts_utc = format_timestamp_ms(r["t"])
-                    records.append((ticker.replace(':', '_'), ts_utc, r["t"], r["o"], r["h"], r["l"], r["c"], r.get("v", 0.0)))
-                execute_values(cursor, insert_query, records)
-                conn.commit()
-                cursor.close()
-                conn.close()
-                print(f"  Downloaded 1-minute data for {ticker} on {date_str} ({len(results)} bars).")
-                mark_date_downloaded_in_db(ticker.replace(':', '_'), date_str, "success")
-            except Exception as e:
-                print(f"Error saving minute bars for {ticker} to database: {e}")
-        else:
-            print(f"  No data for {ticker} on {date_str} (marked empty).")
-            mark_date_downloaded_in_db(ticker.replace(':', '_'), date_str, "empty")
-    else:
-        print(f"  Failed to fetch 1-minute data for {ticker} on {date_str} (marked empty).")
-        mark_date_downloaded_in_db(ticker.replace(':', '_'), date_str, "empty")
-    time.sleep(1.0)
-
-def download_1min_futures(product_code, ticker, date_str):
-    """
-    Send API requests for 1-minute frequency data for futures, then save to database.
-    """
-    processed, status = is_date_downloaded_in_db(product_code, date_str)
-    if processed:
-        return
-        
-    dt = datetime.strptime(date_str, "%Y-%m-%d")
-    next_date_str = (dt + timedelta(days=1)).strftime("%Y-%m-%d")
-    
-    url = f"{BASE_URL}/futures/v1/aggs/{ticker}"
-    params = {
-        "resolution": "1min",
-        "window_start.gte": date_str,
-        "window_start.lt": next_date_str,
-        "limit": 50000
-    }
-    
-    response = api_request(url, params)
-    
-    if response and response.status_code == 200:
-        data = response.json()
-        results = data.get("results", [])
-        
-        if results:
-            try:
-                conn = get_connection()
-                cursor = conn.cursor()
-                insert_query = """
-                    INSERT INTO market_data_1min (ticker, timestamp_utc, timestamp_ms, open, high, low, close, volume)
-                    VALUES %s
-                    ON CONFLICT (ticker, timestamp_utc) DO UPDATE SET
-                        open = EXCLUDED.open,
-                        high = EXCLUDED.high,
-                        low = EXCLUDED.low,
-                        close = EXCLUDED.close,
-                        volume = EXCLUDED.volume
-                """
-                records = []
-                for r in results:
-                    timestamp_ms = r["window_start"] // 1000000
-                    ts_utc = format_timestamp_ns(r["window_start"])
-                    records.append((product_code, ts_utc, timestamp_ms, r["open"], r["high"], r["low"], r["close"], r["volume"]))
-                execute_values(cursor, insert_query, records)
-                conn.commit()
-                cursor.close()
-                conn.close()
-                print(f"  Downloaded 1-minute data for futures {product_code} ({ticker}) on {date_str} ({len(results)} bars).")
-                mark_date_downloaded_in_db(product_code, date_str, "success")
-            except Exception as e:
-                print(f"Error saving minute futures bars for {product_code} to database: {e}")
-        else:
-            print(f"  No data for futures {product_code} ({ticker}) on {date_str} (marked empty).")
-            mark_date_downloaded_in_db(product_code, date_str, "empty")
-    else:
-        print(f"  Failed to fetch 1-minute data for futures {product_code} ({ticker}) on {date_str} (marked empty).")
-        mark_date_downloaded_in_db(product_code, date_str, "empty")
-    time.sleep(1.0)
 
 def main():
-    import argparse
-    parser = argparse.ArgumentParser(description="Download market data through API requests to Massive.com")
-    parser.add_argument('--limit', type=int, default=None, help='Limit to latest N posts')
-    parser.add_argument('--num-posts', type=int, default=None, help='Limit to latest N posts')
-    args, unknown = parser.parse_known_args()
-    
-    limit = args.limit if args.limit is not None else args.num_posts
+    parser = argparse.ArgumentParser(description="Download market data from Massive into the SQLite database.")
+    parser.add_argument("--start", type=date.fromisoformat, default=START_DATE, help="First date (UTC), inclusive.")
+    parser.add_argument("--end", type=date.fromisoformat, default=END_DATE, help="Last date (UTC), inclusive.")
+    parser.add_argument("--assets", nargs="+", default=STOCKS + CRYPTO + FUTURES_PRODUCTS,
+                        help="Tickers/futures products to download (default: all).")
+    args, _ = parser.parse_known_args()
 
-    print("Loading post dates from PostgreSQL database...")
-    post_dates = set()
-    try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        query = "SELECT timestamp_utc FROM trump_posts WHERE topic IS NOT NULL AND topic != 'Miscellaneous' ORDER BY timestamp_utc DESC"
-        if limit is not None:
-            query += " LIMIT %s"
-            cursor.execute(query, (limit,))
+    if not MASSIVE_API_KEY:
+        print("MASSIVE_API_KEY is not set in src/.env.")
+        sys.exit(1)
+
+    today = datetime.now(timezone.utc).date()
+    earliest_available = today - relativedelta(years=MASSIVE_HISTORY_YEARS)
+    start, end = max(args.start, earliest_available), min(args.end, today)
+    if start != args.start:
+        print(f"Massive only serves data from {earliest_available}; starting there instead of {args.start}.")
+    print(f"Downloading market data from {start} to {end}.")
+
+    db_manager.init_tables()
+    jobs = []
+    for asset in args.assets:
+        if asset in FUTURES_PRODUCTS:
+            try:
+                jobs += futures_jobs(asset, start, end)
+            except RuntimeError as e:
+                print(f"Skipping {asset}: {e} Rerun to resume.")
         else:
-            cursor.execute(query)
-        rows = cursor.fetchall()
-        for r in rows:
-            ts = str(r[0])
-            date_str = ts.split(" ")[0]
-            dt = datetime.strptime(date_str, "%Y-%m-%d")
-            post_dates.add(date_str)
-            next_date = dt + timedelta(days=1)
-            post_dates.add(next_date.strftime("%Y-%m-%d"))
-        cursor.close()
-        conn.close()
-        print(f"Loaded {len(post_dates)} unique dates from database.")
-    except Exception as e:
-        print(f"Error loading post dates from database: {e}.")
-        return
-            
-    sorted_dates = sorted(list(post_dates))
-        
-    print(f"Identified {len(sorted_dates)} unique dates (including post dates and next days) for downloading front-month futures data.")
-    
-    # Load cache of front-month futures contracts
-    load_futures_cache()
-    
-    # Download daily data for indices & crypto
-    print("Downloading daily index & crypto data...")
-    for ticker in INDICES + CRYPTO:
-        download_1day_indices_crypto(ticker)
-        
-    # Search for and cache all futures contracts which were active at social media post dates.
-    print("Searching and caching relevant futures contracts...")
-    unique_futures_tickers = {}  # ticker -> (product_code, first_trade_date, last_trade_date)
-    
-    for date_str in sorted_dates:
-        for product in FUTURES_PRODUCTS:
-            result = find_front_month_futures(product, date_str)
-            if result:
-                ticker, last_trade = result
-                unique_futures_tickers[ticker] = (product, EARLIEST_MARKET_DATA_DATE, last_trade)
-                
-    # Download 1-day frequency data for all cached futures contracts
-    print("Downloading 1-Day Futures Contracts Data...")
-    for ticker, (product, first_trade, last_trade) in unique_futures_tickers.items():
-        download_1day_futures(ticker, first_trade, last_trade)
-        
-    # Download 1-min frequency data
-    print("Downloading 1-Minute Frequency Data...")
-    total_dates = len(sorted_dates)
-    for idx, date_str in enumerate(sorted_dates):
-        # Check if all 1-min data has already been processed (either success or empty)
-        all_1min_processed = True
-        for ticker in INDICES:
-            processed, _ = is_date_downloaded_in_db(ticker.replace(':', '_'), date_str)
-            if not processed:
-                all_1min_processed = False
-                break
-        if all_1min_processed:
-            for ticker in CRYPTO:
-                processed, _ = is_date_downloaded_in_db(ticker.replace(':', '_'), date_str)
-                if not processed:
-                    all_1min_processed = False
-                    break
-        if all_1min_processed:
-            for product in FUTURES_PRODUCTS:
-                processed, _ = is_date_downloaded_in_db(product, date_str)
-                if not processed:
-                    all_1min_processed = False
-                    break
-        
-        if all_1min_processed:
-            continue
-            
-        print(f"[{idx+1}/{total_dates}] Processing date: {date_str}")
-        
-        # Indices
-        for ticker in INDICES:
-            download_1min_indices_crypto(ticker, date_str)
-            
-        # Crypto
-        for ticker in CRYPTO:
-            download_1min_indices_crypto(ticker, date_str)
-            
-        # Futures
-        for product in FUTURES_PRODUCTS:
-            result = find_front_month_futures(product, date_str)
-            if result:
-                futures_ticker, _ = result
-                download_1min_futures(product, futures_ticker, date_str)
-                
-    print("Successfully completed download of market data.")
+            jobs += stock_or_crypto_jobs(asset, start, end)
+
+    plan = []  # (ticker, frequency, job start, pending chunks, fetch)
+    for ticker, frequency, job_start, job_end, fetch in jobs:
+        chunks = pending_chunks(ticker, frequency, job_start, job_end)
+        if chunks:
+            plan.append((ticker, frequency, job_start, chunks, fetch))
+    print_plan(plan, len(jobs) - len(plan))
+
+    for ticker, frequency, _, chunks, fetch in plan:
+        print(f"Downloading {ticker} {frequency} from {chunks[0][0]}...")
+        for chunk_start, chunk_end in chunks:
+            download_chunk(ticker, frequency, chunk_start, chunk_end, fetch)
+    print("Market data download completed.")
+
 
 if __name__ == "__main__":
     main()

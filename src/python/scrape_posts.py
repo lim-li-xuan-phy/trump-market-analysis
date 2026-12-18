@@ -1,116 +1,92 @@
 """
-Scrapes Trump's social media posts from the CNN archive and saves the data into PostgreSQL database.
-"""
-import sys
-import requests
-from datetime import date
-from zoneinfo import ZoneInfo
-from dateutil.relativedelta import relativedelta
-import dateutil.parser
-from db_manager import get_connection
-from psycopg2.extras import execute_values
+Stage 1 (posts): download Trump's Truth Social posts from the CNN archive.
+Stage 2: store them unmodified in the `raw_posts` table.
 
-# Constants
-POSTS_ARCHIVE_URL = "https://ix.cnn.io/data/truth-social/truth_archive.json"
-EARLIEST_POSTS_DATE = date(2024, 12, 1) # Limit the earliest date of the scraped posts to 1 Dec 2024
+Every post in the study period is kept, including media-only posts with empty text; filtering is left to the
+data-cleaning stage. Rerunning is safe: new posts are added and engagement counts of existing posts refreshed.
+
+Usage: python scrape_posts.py [--start YYYY-MM-DD] [--end YYYY-MM-DD]
+"""
+import argparse
+import sys
+from datetime import date, timezone
+
+import dateutil.parser
+import requests
+
+import db_manager
+from config import END_DATE, POSTS_ARCHIVE_URL, POSTS_SOURCE, START_DATE
+
+
+def fetch_archive(url=POSTS_ARCHIVE_URL):
+    """Download the full post archive (a JSON list of posts, newest first)."""
+    response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=120)
+    response.raise_for_status()
+    return response.json()
+
+
+def parse_post(post):
+    """
+    Convert one archive entry into a raw_posts record, or return None if it has no ID or no valid timestamp.
+    """
+    post_id = post.get("id")
+    created_at = post.get("created_at")
+    if not post_id or not created_at:
+        return None
+    try:
+        dt = dateutil.parser.isoparse(created_at)
+    except (ValueError, OverflowError):
+        print(f"Warning: could not parse timestamp {created_at!r} of post {post_id}.")
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)  # Archive timestamps are UTC ('Z')
+
+    return {
+        "post_id": str(post_id),
+        "timestamp_utc": dt.astimezone(timezone.utc).replace(tzinfo=None),
+        "original_timestamp": created_at,
+        "content": post.get("content") or "",
+        "url": post.get("url"),
+        "media": post.get("media") or [],
+        "replies_count": post.get("replies_count"),
+        "reblogs_count": post.get("reblogs_count"),
+        "favourites_count": post.get("favourites_count"),
+        "source": POSTS_SOURCE,
+    }
+
+
+def collect_posts(archive, start_date=START_DATE, end_date=END_DATE):
+    """Parse the archive and keep posts whose UTC date is within [start_date, end_date], oldest first."""
+    posts = []
+    for entry in archive:
+        post = parse_post(entry)
+        if post is not None and start_date <= post["timestamp_utc"].date() <= end_date:
+            posts.append(post)
+    posts.sort(key=lambda p: (p["timestamp_utc"], p["post_id"]))
+    return posts
+
 
 def main():
-    cutoff_date = EARLIEST_POSTS_DATE
-    print(f"Running scraper (filtering posts after earliest scrape date: {cutoff_date}).")
-    
-    # Get timestamps of posts already in database
-    scraped_timestamps = set()
-    try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT timestamp_utc FROM trump_posts")
-        scraped_timestamps = {row[0].strftime("%Y-%m-%d %H:%M:%S") for row in cursor.fetchall() if row[0] is not None}
-        print(f"Found {len(scraped_timestamps)} posts already in database.")
-        cursor.close()
-        conn.close()
-    except Exception as e:
-        print(f"Could not load posts from database: {e}.")
-            
+    parser = argparse.ArgumentParser(description="Scrape Trump's Truth Social posts into the SQLite database.")
+    parser.add_argument("--start", type=date.fromisoformat, default=START_DATE, help="First post date (UTC), inclusive.")
+    parser.add_argument("--end", type=date.fromisoformat, default=END_DATE, help="Last post date (UTC), inclusive.")
+    args, _ = parser.parse_known_args()
+
     print(f"Fetching posts from {POSTS_ARCHIVE_URL}...")
     try:
-        response = requests.get(POSTS_ARCHIVE_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
-        if response.status_code != 200:
-            print(f"Error fetching Truth Social archive: {response.status_code}")
-            sys.exit(1)
-        posts_data = response.json()
-    except Exception as e:
-        print(f"Exception while fetching Truth Social archive: {e}")
+        archive = fetch_archive()
+    except (requests.RequestException, ValueError) as e:
+        print(f"Error fetching post archive: {e}")
         sys.exit(1)
+    print(f"Archive contains {len(archive)} posts.")
 
-    print(f"Found {len(posts_data)} total posts in the archive. Processing...")
+    posts = collect_posts(archive, args.start, args.end)
+    print(f"{len(posts)} posts fall between {args.start} and {args.end}.")
 
-    new_posts = []
-    total_scraped_posts = 0
+    db_manager.init_tables()
+    n_new = db_manager.insert_posts(posts)
+    print(f"Scraping completed! Added {n_new} new posts and refreshed {len(posts) - n_new} existing posts.")
 
-    # Process posts. The JSON list is sorted newest first.
-    for post in posts_data:
-        created_at = post.get("created_at")
-        if not created_at:
-            continue
-
-        try:
-            dt = dateutil.parser.parse(created_at)
-            doc_date = dt.date()
-        except Exception as e:
-            print(f"Warning: Could not parse post date {created_at}: {e}")
-            continue
-
-        # Stop processing once we reach posts older than cutoff_date
-        if doc_date < cutoff_date:
-            break
-
-        # Convert to UTC string format '%Y-%m-%d %H:%M:%S'
-        try:
-            dt_utc = dt.astimezone(ZoneInfo("UTC"))
-            utc_ts = dt_utc.strftime("%Y-%m-%d %H:%M:%S")
-        except Exception as e:
-            print(f"Warning: Could not convert date {created_at} to UTC: {e}")
-            continue
-
-        # Skip if already in database
-        if utc_ts in scraped_timestamps:
-            continue
-
-        message = post.get("content", "")
-        if not message:
-            # Skip empty posts
-            continue
-        message = message.strip()
-
-        source_url = post.get("url", "https://truthsocial.com/")
-        source_type = "Truth Social"
-        original_timestamp = created_at
-
-        new_posts.append((utc_ts, original_timestamp, message, source_url, source_type))
-
-    if new_posts:
-        print(f"Saving {len(new_posts)} new posts to the database...")
-        # Since JSON is newest on top, reverse order to let posts in the database be oldest on top.
-        new_posts.reverse()
-        try:
-            conn = get_connection()
-            cursor = conn.cursor()
-            insert_query = """
-                INSERT INTO trump_posts (timestamp_utc, original_timestamp, message, source_url, source_type)
-                VALUES %s
-                ON CONFLICT (timestamp_utc) DO NOTHING
-            """
-            execute_values(cursor, insert_query, new_posts)
-            conn.commit()
-            total_scraped_posts = len(new_posts)
-            cursor.close()
-            conn.close()
-        except Exception as db_err:
-            print(f"Error saving posts to database: {db_err}")
-    else:
-        print("No new posts to save.")
-
-    print(f"Scraping completed! Added {total_scraped_posts} posts to PostgreSQL database.")
 
 if __name__ == "__main__":
     main()
