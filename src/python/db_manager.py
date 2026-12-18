@@ -10,7 +10,6 @@ Tables:
     raw_posts               One row per social media post (keyed by the platform's post ID).
     raw_market_data_1min    1-minute OHLCV bars, one row per (instrument ticker, bar start time).
     raw_market_data_1day    1-day OHLCV bars, one row per (instrument ticker, bar start time).
-    futures_front_month     Front-month futures contract for each product on each calendar date.
     raw_download_log        Which (ticker, frequency, date range) chunks have been downloaded, so reruns resume.
 
 SQLite has no date/time types, so timestamps are stored as UTC ISO-8601 text ('YYYY-MM-DD HH:MM:SS[.ffffff]')
@@ -115,14 +114,6 @@ def init_tables():
             );
             CREATE INDEX IF NOT EXISTS raw_posts_timestamp_idx ON raw_posts (timestamp_utc);
 
-            CREATE TABLE IF NOT EXISTS futures_front_month (
-                product TEXT NOT NULL,
-                date TEXT NOT NULL,
-                ticker TEXT,                        -- NULL if no active contract was found
-                last_trade_date TEXT,
-                PRIMARY KEY (product, date)
-            );
-
             CREATE TABLE IF NOT EXISTS raw_download_log (
                 ticker TEXT NOT NULL,
                 frequency TEXT NOT NULL,            -- '1min' or '1day'
@@ -137,8 +128,8 @@ def init_tables():
         for table in MARKET_DATA_TABLES.values():
             cur.executescript(f"""
                 CREATE TABLE IF NOT EXISTS {table} (
-                    asset TEXT NOT NULL,            -- e.g. JPM, X_BTCUSD, ES (futures product)
-                    ticker TEXT NOT NULL,           -- instrument actually traded, e.g. JPM, X:BTCUSD, ESZ6
+                    asset TEXT NOT NULL,            -- e.g. JPM, X_BTCUSD
+                    ticker TEXT NOT NULL,           -- instrument actually traded, e.g. JPM, X:BTCUSD
                     timestamp_utc TEXT NOT NULL,    -- bar start time, UTC
                     timestamp_ms INTEGER NOT NULL,  -- bar start time, Unix epoch milliseconds
                     open REAL,
@@ -204,30 +195,6 @@ def insert_bars(frequency, bars):
                 close = excluded.close, volume = excluded.volume
         """, [tuple(to_db(v) for v in bar) for bar in bars])
     return len(bars)
-
-
-def load_front_months(product):
-    """Return {date: (ticker, last_trade_date)} of cached front-month contracts for a futures product."""
-    with cursor() as cur:
-        cur.execute("SELECT date, ticker, last_trade_date FROM futures_front_month WHERE product = ?", (product,))
-        return {
-            date.fromisoformat(d): (ticker, date.fromisoformat(last) if last else None)
-            for d, ticker, last in cur.fetchall()
-        }
-
-
-def save_front_months(product, front_months):
-    """Upsert {date: (ticker, last_trade_date)} front-month contracts for a futures product."""
-    if not front_months:
-        return
-    rows = [(product, to_db(d), ticker, to_db(last)) for d, (ticker, last) in front_months.items()]
-    with cursor() as cur:
-        cur.executemany("""
-            INSERT INTO futures_front_month (product, date, ticker, last_trade_date)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (product, date) DO UPDATE SET
-                ticker = excluded.ticker, last_trade_date = excluded.last_trade_date
-        """, rows)
 
 
 def is_chunk_downloaded(ticker, frequency, start_date, end_date):

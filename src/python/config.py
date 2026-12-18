@@ -1,9 +1,9 @@
 """
-Shared settings for stage 1 (data collection) and stage 2 (raw data storage).
+Configurations for downloading and storing data.
 """
 from datetime import date
 
-# Study period (see README "Data source"). Both dates are inclusive and in UTC.
+# Range of data to be downloaded. Both dates are inclusive and in UTC.
 START_DATE = date(2024, 12, 18)
 END_DATE = date(2026, 12, 18)
 
@@ -11,7 +11,7 @@ END_DATE = date(2026, 12, 18)
 POSTS_ARCHIVE_URL = "https://ix.cnn.io/data/truth-social/truth_archive.json"
 POSTS_SOURCE = "Truth Social"
 
-# Market data (Massive API)
+# Details for using Massive API
 MASSIVE_BASE_URL = "https://api.massive.com"
 MASSIVE_HISTORY_YEARS = 2  # Free-tier Massive accounts only serve the last 2 years of data
 
@@ -32,7 +32,6 @@ STOCKS = list(dict.fromkeys(t for tickers in STOCKS_BY_TOPIC.values() for t in t
 TICKER_START_DATES = {"SPCX": date(2026, 6, 12)}
 
 CRYPTO = ["X:BTCUSD"]        # Add 'X:' to indicate that the ticker is a cryptocurrency
-FUTURES_PRODUCTS = ["ES"]    # E-mini S&P 500
 
 def asset_name(ticker):
     """Converts the ticker code for Massive API into a column name in the database. eg. 'X:BTCUSD' -> 'X_BTCUSD'"""
