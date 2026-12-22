@@ -37,6 +37,26 @@ NEGATIVE_THRESHOLD = -0.05
 # Regex patterns for topic classification. If a post is tied in two or more topics, the post would
 # be classified as the earlier topic.
 TOPIC_KEYWORDS = {
+    'China': [
+        r'\bchina\b', r'\bchinese\b', r'\bbeijing\b', r'\bxi\b', r'\bccp\b', r'\bshanghai\b', r'\btaiwan\b'
+    ],
+
+    'Iran war/Oil': [
+        r'\biran(?:ian)?s?\b', r'\btehran\b', r'\bhormuz\b', r'\bisrael\w*\b', r'\boil\b', r'\bcrude\b',
+        r'\bpetroleum\b', r'\bgasoline\b', r'\bgas prices?\b', r'\bnatural gas\b', r'\bopec\b', r'\bmiddle east\b'
+        r'\bfracking\b', r'\bdrill(?:ing)?\b', r'\bpipelines?\b', r'\bgas\b', r'\bcoal\b', r'\bpower plants?\b', 
+        r'\bblockade\b', r'\blebanon\b', r'\bhezbollah\b', r'\bmines\b', r'\bships\b', r'\btankers?\b'
+    ],
+
+    'Russia/Ukraine': [
+        r'\bputin', r'\brussia', r'\bukrain', r'\bzelensk', r'\bkremlin\b', r'\bmoscow\b', r'\bkyiv\b', r'\bkiev\b'
+    ],
+
+    'Tariffs': [
+        r'\btariff(?:s|ed)?\b', r'\btrade\b', r'\breciprocal\b', r'\bnafta\b', r'\busmca\b', r'\bsection 232\b',
+        r'\bimports?\b', r'\bexports?\b', r'\bdut(?:y|ies)\b', r'\beu\b', r'\beuropean union\b'
+    ],
+
     'Domestic economy': [
         r'\bfederal reserve\b', r'\bthe fed\b', r'(?-i:\bFED\b)', r'\bfed (?:chair\w*|governors?|board)\b', 
         r'\binterest rates?\b', r'\brate cuts?\b', r'\bcut(?:s|ting)? (?:interest )?rates\b', r'\bmonetary policy\b', 
@@ -45,26 +65,6 @@ TOPIC_KEYWORDS = {
         r'\btax cuts?\b', r'\bjobs\b', r'\bprices\b', r'\bhousing\b', r'\bmortgages?\b', r'\bwages\b', 
         r'\bmanufacturing\b', r'\btaxes\b', r'\bdeductions?\b', r'\binvestments?\b', r'\bdeficit\b', 
         r'(?<!dina )(?<!colin )\bpowell\b'
-    ],
-
-    'China': [
-        r'\bchina\b', r'\bchinese\b', r'\bbeijing\b', r'\bxi\b', r'\bccp\b', r'\bshanghai\b', r'\btaiwan\b'
-    ],
-
-    'Tariffs': [
-        r'\btariff(?:s|ed)?\b', r'\btrade\b', r'\breciprocal\b', r'\bnafta\b', r'\busmca\b', r'\bsection 232\b',
-        r'\bimports?\b', r'\bexports?\b', r'\bdut(?:y|ies)\b', r'\beu\b', r'\beuropean union\b'
-    ],
-
-    'Iran war/Oil': [
-        r'\biran(?:ian)?s?\b', r'\btehran\b', r'\bhormuz\b', r'\bisrael\w*\b', r'\boil\b', r'\bcrude\b',
-        r'\bpetroleum\b', r'\bgasoline\b', r'\bgas prices?\b', r'\bnatural gas\b', r'\blng\b', r'\bopec\b',
-        r'\bfracking\b', r'\bdrill(?:ing)?\b', r'\bpipelines?\b', r'\bgas\b', r'\bcoal\b', r'\bpower plants?\b', 
-        r'\bblockade\b', r'\blebanon\b', r'\bhezbollah\b', r'\bmines\b', r'\bships\b', r'\btankers?\b'
-    ],
-
-    'Russia/Ukraine': [
-        r'\bputin', r'\brussia', r'\bukrain', r'\bzelensk', r'\bkremlin\b', r'\bmoscow\b', r'\bkyiv\b', r'\bkiev\b'
     ],
 
     'Technology': [
@@ -259,9 +259,6 @@ def main():
     print('\nTopic distribution:')
     for label, count in df['topic'].value_counts().items():
         print(f'  {label:<30}: {count:>6} ({count / n * 100:>5.1f}%)')
-    print('\nMean sentiment score by topic:')
-    print(df.groupby('topic')['sentiment_score'].agg(['count', 'mean']).round(3).sort_values('count', ascending=False)
-          .to_string())
     print('=' * 50)
 
 
